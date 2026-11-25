@@ -104,5 +104,110 @@ class OpenSessionTests(unittest.TestCase):
         self.assertIsNone(self.app._open_session_ids())
 
 
+class CopyCwdTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+
+    def test_cwd_is_the_launch_directory_recorded_in_the_transcript(self):
+        # The project folder name C---Projects cannot say this was C:\_Projects.
+        lines = [
+            {"type": "summary"},
+            {"type": "user", "cwd": "C:\\_Projects", "message": {"content": "hi"}},
+            {"type": "user", "cwd": "C:\\_Projects\\sub", "message": {"content": "more"}},
+        ]
+        path = self.dir / "session.jsonl"
+        path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
+
+        self.assertEqual(self.app._parse_claude_session(path)["cwd"], "C:\\_Projects")
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths compare case-insensitively")
+    def test_one_directory_in_two_spellings_is_one_directory(self):
+        self.app.session_lookup = {"a": {"cwd": "C:\\X"}, "b": {"cwd": "c:\\x"}, "c": {"cwd": ""}}
+
+        self.assertEqual(self.app._cwds_of(["a", "b", "c"]), ["C:\\X"])
+
+    def test_different_directories_stay_apart(self):
+        self.app.session_lookup = {"a": {"cwd": "C:\\X"}, "b": {"cwd": "C:\\Y"}}
+
+        self.assertEqual(self.app._cwds_of(["a", "b"]), ["C:\\X", "C:\\Y"])
+
+
+class OpenInTerminalTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app._open_session_ids = lambda: {KEPT}
+
+    def claude(self, name, cwd=None):
+        return {"source": "claude", "session_filename": name, "cwd": cwd or self.folder}
+
+    def test_only_closed_claude_sessions_in_existing_folders_are_resumable(self):
+        self.app.session_lookup = {
+            "ok": self.claude(GONE),
+            "open": self.claude(KEPT),
+            "agent": self.claude("agent-a1b2c3"),
+            "moved": self.claude(GONE, os.path.join(self.folder, "absent")),
+            "codex": {"source": "codex", "session_filename": GONE, "cwd": self.folder},
+        }
+
+        resumable, skipped = self.app._resumable_sessions(list(self.app.session_lookup))
+
+        self.assertEqual(resumable, [(self.folder, GONE)])
+        self.assertEqual(skipped, 4)
+
+    def test_a_session_open_in_a_window_is_not_greyed_out(self):
+        self.assertTrue(self.app._can_resume(self.claude(KEPT)))
+        self.assertFalse(self.app._can_resume(self.claude("agent-a1b2c3")))
+
+    def test_a_folders_sessions_become_numbered_tabs_next_to_each_other(self):
+        args = self.app._terminal_args([("C:\\a\\Mods", GONE), ("C:\\a\\Solo", GONE), ("C:\\a\\Mods", KEPT)])
+
+        def tab(title, cwd, session_id):
+            return ["new-tab", "--title", title, "-d", cwd] + [
+                "powershell", "-NoExit", "-Command", "claude", "--resume", session_id
+            ]
+
+        self.assertEqual(
+            args,
+            tab("Mods \u00b7 1", "C:\\a\\Mods", GONE)
+            + [";"]
+            + tab("Mods \u00b7 2", "C:\\a\\Mods", KEPT)
+            + [";"]
+            + tab("Solo", "C:\\a\\Solo", GONE),
+        )
+
+    def test_a_semicolon_in_a_folder_name_does_not_split_the_command(self):
+        args = self.app._terminal_args([("C:\\a;b", GONE)])
+
+        self.assertEqual(args.count(";"), 0)
+        self.assertIn("C:\\a\\;b", args)
+
+    def test_a_tab_without_a_session_id_starts_a_new_session(self):
+        args = self.app._terminal_args([("C:\\a\\Mods", None)])
+
+        self.assertEqual(
+            args, ["new-tab", "--title", "Mods", "-d", "C:\\a\\Mods", "powershell", "-NoExit", "-Command", "claude"]
+        )
+
+    def test_only_folders_with_no_resumable_session_are_offered(self):
+        root = Path(self.folder)
+        for name in ("Used", "fresh", "Parent", "Parent/src", "CodexOnly"):
+            (root / name).mkdir()
+        (root / "notes.txt").write_text("x")
+        self.app.new_session_root = root
+        self.app.session_lookup = {
+            "used": self.claude(GONE, str(root / "Used").upper()),
+            "sub": self.claude(GONE, str(root / "Parent" / "src")),
+            "codex": {"source": "codex", "session_filename": GONE, "cwd": str(root / "CodexOnly")},
+        }
+
+        self.assertEqual(self.app._folders_without_session(), ["CodexOnly", "fresh", "Parent"])
+
+
 if __name__ == "__main__":
     unittest.main()

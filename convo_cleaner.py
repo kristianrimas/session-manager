@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 import tkinter as tk
 from datetime import datetime
@@ -27,7 +28,7 @@ CONTENT_HASH_RE = re.compile(r"^[0-9a-f]+$", re.I)
 class ConvoCleanerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Conversation Manager (Claude + Codex)")
+        self.root.title("Session Manager")
         self.root.geometry("1200x720")
         self.root.minsize(980, 520)
 
@@ -47,6 +48,8 @@ class ConvoCleanerApp:
         self.paste_cache_path = Path.home() / ".claude" / "paste-cache"
         # Each open Claude Code window keeps <pid>.json here naming the session it is on
         self.open_sessions_path = Path.home() / ".claude" / "sessions"
+        # New Session offers the folders directly inside this one
+        self.new_session_root = Path("C:\\_Projects")
 
         # Data storage
         self.groups_data = {}
@@ -132,6 +135,18 @@ class ConvoCleanerApp:
         ttk.Button(
             btn_frame, text="Sweep Orphans", command=self.sweep_orphans
         ).pack(side=tk.LEFT, padx=(15, 5))
+        ttk.Button(btn_frame, text="Copy CWD", command=self.copy_cwd).pack(side=tk.LEFT, padx=(15, 5))
+        ttk.Button(btn_frame, text="Open in Terminal", command=self.open_in_terminal).pack(
+            side=tk.LEFT, padx=(0, 5)
+        )
+        self.new_folder_var = tk.StringVar()
+        self.new_folder_box = ttk.Combobox(
+            btn_frame, textvariable=self.new_folder_var, state="readonly", width=22,
+            # Filled on each drop-down, so a folder created since startup is listed.
+            postcommand=lambda: self.new_folder_box.configure(values=self._folders_without_session()),
+        )
+        self.new_folder_box.pack(side=tk.LEFT, padx=(15, 5))
+        ttk.Button(btn_frame, text="New Session", command=self.new_session).pack(side=tk.LEFT, padx=(0, 5))
 
         self.delete_btn = ttk.Button(btn_frame, text="Delete Selected", command=self.delete_selected)
         self.delete_btn.pack(side=tk.RIGHT)
@@ -164,6 +179,8 @@ class ConvoCleanerApp:
 
         style = ttk.Style()
         style.configure("Treeview", rowheight=25)
+        # Rows that Open in Terminal cannot open.
+        self.tree.tag_configure("unopenable", foreground="gray")
 
     # ── Data Loading ──────────────────────────────────────────────
 
@@ -176,6 +193,10 @@ class ConvoCleanerApp:
         claude_sessions, claude_size = self._load_claude_sessions()
         desktop_sessions, desktop_size = self._load_desktop_sessions()
         codex_sessions, codex_size = self._load_codex_sessions()
+
+        for session_iid, info in self.session_lookup.items():
+            if not self._can_resume(info):
+                self.tree.item(session_iid, tags=("session", "unopenable"))
 
         if self._sort_column:
             self._apply_sort()
@@ -244,6 +265,7 @@ class ConvoCleanerApp:
                     created = self._format_date(entry.get("created", ""))
                     modified = self._format_date(entry.get("modified", ""))
                     branch = entry.get("gitBranch", "")
+                    cwd = index_data.get("originalPath", "")
                 else:
                     si = self._parse_claude_session(jsonl_path)
                     summary = si.get("summary", "")[:80]
@@ -251,6 +273,7 @@ class ConvoCleanerApp:
                     created = self._format_date(si.get("created", ""))
                     modified = self._format_date(si.get("modified", ""))
                     branch = si.get("branch", "")
+                    cwd = si.get("cwd", "")
 
                 size = self._get_file_size(jsonl_path)
                 total_size += jsonl_path.stat().st_size if jsonl_path.exists() else 0
@@ -268,6 +291,7 @@ class ConvoCleanerApp:
                     "safe_id": safe_id,
                     "session_filename": session_filename,
                     "group_iid": group_iid,
+                    "cwd": cwd,
                 }
 
                 self.tree.insert(
@@ -359,6 +383,7 @@ class ConvoCleanerApp:
                     "source": "desktop",
                     "json_path": json_path,
                     "group_iid": group_iid,
+                    "cwd": cwd,
                 }
 
                 self.tree.insert(
@@ -430,6 +455,7 @@ class ConvoCleanerApp:
                     "jsonl_path": jsonl_path,
                     "root_path": entry["root_path"],
                     "group_iid": group_iid,
+                    "cwd": si.get("cwd", ""),
                 }
 
                 self.tree.insert(
@@ -471,12 +497,13 @@ class ConvoCleanerApp:
     # ── Claude Session Parsing ────────────────────────────────────
 
     def _parse_claude_session(self, jsonl_path):
-        info = {"summary": "", "message_count": 0, "created": "", "modified": "", "branch": ""}
+        info = {"summary": "", "message_count": 0, "created": "", "modified": "", "branch": "", "cwd": ""}
         try:
             first_user_message = None
             timestamps = []
             message_count = 0
             branch = ""
+            cwd = ""
 
             with open(jsonl_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -506,6 +533,10 @@ class ConvoCleanerApp:
                     if not branch and entry.get("gitBranch"):
                         branch = entry.get("gitBranch")
 
+                    # The first cwd is the launch directory; later lines follow any cd.
+                    if not cwd and entry.get("cwd"):
+                        cwd = entry.get("cwd")
+
                     if entry.get("timestamp"):
                         timestamps.append(entry.get("timestamp"))
 
@@ -513,6 +544,7 @@ class ConvoCleanerApp:
                 info["summary"] = first_user_message.split("\n")[0][:100]
             info["message_count"] = message_count
             info["branch"] = branch
+            info["cwd"] = cwd
 
             if timestamps:
                 timestamps.sort()
@@ -729,6 +761,139 @@ class ConvoCleanerApp:
             self.status_var.set(f"{session_count} session(s) selected")
         else:
             self.status_var.set("Ready")
+
+    def _cwds_of(self, session_ids):
+        # Keyed by normcase so C:\X and c:\x count as one directory.
+        cwds = {}
+        for session_id in session_ids:
+            cwd = self.session_lookup.get(session_id, {}).get("cwd")
+            if cwd:
+                cwds.setdefault(os.path.normcase(cwd), cwd)
+        return list(cwds.values())
+
+    def _selected_session_ids(self):
+        session_ids = []
+        for item in self.tree.selection():
+            # A group row stands for its sessions; a session row has no children.
+            session_ids.extend(self.tree.get_children(item) or [item])
+        # Clicking a group selects it and its sessions, so each session arrives twice.
+        return list(dict.fromkeys(session_ids))
+
+    def copy_cwd(self):
+        cwds = self._cwds_of(self._selected_session_ids())
+        if not cwds:
+            self.status_var.set("Select a session or group to copy its directory")
+            return
+        if len(cwds) > 1:
+            self.status_var.set(f"Selection spans {len(cwds)} directories, select one")
+            return
+
+        self.root.clipboard_clear()
+        self.root.clipboard_append(cwds[0])
+        self.status_var.set(f"Copied {cwds[0]}")
+
+    # Opening more tabs than this at once asks first, since clicking a group selects all of it.
+    OPEN_WITHOUT_ASKING = 6
+
+    def open_in_terminal(self):
+        sessions, skipped = self._resumable_sessions(self._selected_session_ids())
+        skipped_note = f", {skipped} skipped (already open, not a Claude session, or folder gone)" if skipped else ""
+        if not sessions:
+            self.status_var.set(f"Select a Claude session to open{skipped_note}")
+            return
+        if len(sessions) > self.OPEN_WITHOUT_ASKING and not messagebox.askyesno(
+            "Open in Terminal", f"Open {len(sessions)} terminal tabs?"
+        ):
+            return
+        if self._start_terminal("Open in Terminal", sessions):
+            self.status_var.set(f"Opened {len(sessions)} session(s) in Windows Terminal{skipped_note}")
+
+    def new_session(self):
+        name = self.new_folder_var.get()
+        folder = os.path.join(self.new_session_root, name)
+        if not name or not os.path.isdir(folder):
+            self.status_var.set("Pick a folder to start a new session in")
+            return
+        if self._start_terminal("New Session", [(folder, None)]):
+            # Cleared so a second click cannot start another session in a folder that now has one.
+            self.new_folder_var.set("")
+            self.status_var.set(f"Started a new session in {folder}")
+
+    def _start_terminal(self, dialog_title, sessions):
+        """Open one Windows Terminal tab per (cwd, session ID); False when it could not start."""
+        try:
+            # A named window collects every tab opened from here; without -w each click opens a new window.
+            subprocess.Popen(["wt.exe", "-w", "ConvoCleaner", *self._terminal_args(sessions)])
+        except OSError as e:
+            messagebox.showerror(dialog_title, f"Could not start Windows Terminal: {e}")
+            return False
+        return True
+
+    def _folders_without_session(self):
+        """Names of the folders in new_session_root that Open in Terminal has no session for."""
+        taken = {
+            os.path.normcase(os.path.normpath(info["cwd"]))
+            for info in self.session_lookup.values()
+            if self._can_resume(info)
+        }
+        try:
+            folders = [entry for entry in os.scandir(self.new_session_root) if entry.is_dir()]
+        except OSError:
+            return []
+        return sorted(
+            (entry.name for entry in folders if os.path.normcase(entry.path) not in taken), key=str.lower
+        )
+
+    def _resumable_sessions(self, session_ids):
+        """The (cwd, session ID) pairs `claude --resume` can reopen, and how many rows were skipped."""
+        open_ids = self._open_session_ids() or set()
+        resumable = []
+        skipped = 0
+        for session_id in session_ids:
+            info = self.session_lookup.get(session_id, {})
+            if self._can_resume(info) and info["session_filename"] not in open_ids:
+                resumable.append((info["cwd"], info["session_filename"]))
+            else:
+                skipped += 1
+        return resumable, skipped
+
+    @staticmethod
+    def _can_resume(info):
+        """Whether `claude --resume` can reopen this session once no window has it open."""
+        cwd = info.get("cwd")
+        return bool(
+            info.get("source") == "claude"
+            # The ID goes onto a command line, and subagent transcripts are named agent-*.
+            and SESSION_ID_RE.match(info.get("session_filename", ""))
+            and cwd
+            and os.path.isdir(cwd)
+        )
+
+    @staticmethod
+    def _terminal_args(sessions):
+        """Windows Terminal arguments for one tab per (cwd, session ID), a folder's tabs together.
+
+        A session ID of None starts a new session in that folder.
+        """
+        by_folder = {}
+        for cwd, session_id in sessions:
+            by_folder.setdefault(os.path.normcase(cwd), []).append((cwd, session_id))
+
+        args = []
+        for folder_sessions in by_folder.values():
+            for number, (cwd, session_id) in enumerate(folder_sessions, 1):
+                title = Path(cwd).name or cwd
+                if len(folder_sessions) > 1:
+                    title = f"{title} · {number}"
+                if args:
+                    args.append(";")
+                # Windows Terminal splits its command line on ";" unless it is escaped.
+                args += ["new-tab", "--title", title.replace(";", "\\;"), "-d", cwd.replace(";", "\\;")]
+                # -NoExit keeps the tab, in that directory, after Claude exits.
+                args += ["powershell", "-NoExit", "-Command", "claude"]
+                if session_id:
+                    args += ["--resume", session_id]
+        return args
 
     def select_all_sessions(self):
         selected = self.tree.selection()
