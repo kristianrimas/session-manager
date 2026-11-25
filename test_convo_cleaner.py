@@ -174,6 +174,19 @@ class SessionTraceTests(unittest.TestCase):
         self.assertEqual(clean.read_bytes(), b'{"projects": {"C:/b": {"lastSessionId": "%s"}}}' % KEPT.encode())
         self.assertEqual(sorted(p.name for p in self.app.claude_backups_path.iterdir()), [stale.name, clean.name])
 
+    def test_clearing_session_records_covers_empty_folders_and_the_config_and_reports_it(self):
+        self.write_config()
+        self.app.claude_projects_path = self.home / "projects"
+        (self.app.claude_projects_path / "C--emptied").mkdir(parents=True)
+        errors = []
+
+        note = self.app._clear_session_records(set(), errors)
+
+        self.assertEqual(errors, [])
+        self.assertIn("2 project(s)", note)
+        self.assertEqual(list(self.app.claude_projects_path.iterdir()), [])
+        self.assertNotIn("lastSessionId", self.saved_config()["projects"]["C:/c"])
+
     def test_only_project_folders_holding_nothing_are_removed(self):
         self.app.claude_projects_path = self.home / "projects"
         self.write_transcript(KEPT, {"type": "user", "sessionId": KEPT})
@@ -306,6 +319,20 @@ class OpenInTerminalTests(unittest.TestCase):
     def test_a_session_open_in_a_window_is_not_greyed_out(self):
         self.assertTrue(self.app._can_resume(self.claude(KEPT)))
         self.assertFalse(self.app._can_resume(self.claude("agent-a1b2c3")))
+
+    def test_a_session_open_in_a_window_is_held_back_from_deletion(self):
+        self.app.session_lookup = {
+            "closed": self.claude(GONE),
+            "open": self.claude(KEPT),
+            "codex": {"source": "codex", "session_filename": KEPT},
+            "desktop": {"source": "desktop"},
+        }
+        rows = list(self.app.session_lookup)
+
+        self.assertEqual(self.app._closed_sessions(rows), (["closed", "codex", "desktop"], 1))
+
+        self.app._open_session_ids = lambda: None
+        self.assertEqual(self.app._closed_sessions(rows), (rows, 0))
 
     def test_a_folders_sessions_become_numbered_tabs_next_to_each_other(self):
         args = self.app._terminal_args([("C:\\a\\Mods", GONE), ("C:\\a\\Solo", GONE), ("C:\\a\\Mods", KEPT)])

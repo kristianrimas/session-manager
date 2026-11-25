@@ -1008,9 +1008,20 @@ class ConvoCleanerApp:
             messagebox.showinfo("Info", "Please select sessions to delete (not group folders)")
             return
 
+        sessions_to_delete, open_count = self._closed_sessions(sessions_to_delete)
+        open_note = (
+            f"{open_count} selected session(s) are open in a Claude Code window and will be skipped.\n"
+            "Close them first to delete them.\n\n"
+            if open_count
+            else ""
+        )
+        if not sessions_to_delete:
+            messagebox.showinfo("Info", open_note.strip())
+            return
+
         confirm = messagebox.askyesno(
             "Confirm Deletion",
-            f"Are you sure you want to delete {len(sessions_to_delete)} session(s)?\n\n"
+            f"{open_note}Are you sure you want to delete {len(sessions_to_delete)} session(s)?\n\n"
             "This will delete selected conversation files and what Claude Code kept for them:\n"
             "prompt history, pastes, file-edit backups, uploads and temp scratchpads.\n"
             "This action cannot be undone!",
@@ -1111,8 +1122,6 @@ class ConvoCleanerApp:
                             errors.append(f"Failed to update index for {proj_name}: {e}")
                     break
 
-        self._remove_empty_project_folders()
-
         for session_id in self._orphaned_by_deletion(mentioned_session_ids, deleted_session_ids):
             scratchpads_removed += self._remove_scratchpad(session_id, errors)
             traces_removed += self._remove_session_traces(session_id, errors)
@@ -1120,16 +1129,7 @@ class ConvoCleanerApp:
 
         history_removed = self._purge_prompt_history(deleted_session_ids, errors)
         herdr_cleared, herdr_left = self._scrub_herdr_state(deleted_session_ids, errors)
-        config_cleared, config_left = self._scrub_last_session(deleted_session_ids, errors)
-
-        config_note = ""
-        if config_cleared:
-            config_note += f"\nAlso cleared the last-session record of {config_cleared} project(s) in .claude.json."
-        if config_left:
-            config_note += (
-                f"\n.claude.json could not be changed safely just now, so the last-session record "
-                f"of {config_left} project(s) was left. The next delete retries."
-            )
+        config_note = self._clear_session_records(deleted_session_ids, errors)
 
         herdr_note = ""
         if herdr_cleared:
@@ -1167,6 +1167,37 @@ class ConvoCleanerApp:
             )
 
         self.load_all()
+
+    def _clear_session_records(self, session_ids, errors):
+        """Remove what still names a session once its files are gone, here and from earlier deletions.
+
+        That is the project folders left empty and the last-session records in .claude.json.
+        Returns the lines to add to the result dialog.
+        """
+        self._remove_empty_project_folders()
+        cleared, left = self._scrub_last_session(session_ids, errors)
+        note = ""
+        if cleared:
+            note += f"\nAlso cleared the last-session record of {cleared} project(s) in .claude.json."
+        if left:
+            note += (
+                f"\n.claude.json could not be changed safely just now, so the last-session record "
+                f"of {left} project(s) was left. It is retried next time."
+            )
+        return note
+
+    def _closed_sessions(self, item_ids):
+        """The rows that can be deleted, and how many were dropped for being open in a Claude Code window.
+
+        A window that is still running writes its scratchpad and its .claude.json record back.
+        """
+        open_ids = self._open_session_ids() or set()
+        closed = []
+        for item_id in item_ids:
+            info = self.session_lookup.get(item_id, {})
+            if not (info.get("source") == "claude" and info.get("session_filename") in open_ids):
+                closed.append(item_id)
+        return closed, len(item_ids) - len(closed)
 
     def _remove_empty_project_folders(self):
         """Remove every project folder that holds nothing.
@@ -1670,7 +1701,12 @@ class ConvoCleanerApp:
         kept_note = f"\n{kept} kept: still referenced by a surviving conversation.\n" if kept else ""
 
         if not orphans and not orphan_history_ids:
-            messagebox.showinfo("Sweep Orphans", f"No orphaned leftovers found.\n{kept_note}")
+            errors = []
+            config_note = self._clear_session_records(set(), errors)
+            error_note = "\n\nErrors:\n" + "\n".join(errors[:5]) if errors else ""
+            messagebox.showinfo(
+                "Sweep Orphans", f"No orphaned leftovers found.\n{kept_note}{config_note}{error_note}"
+            )
             self.status_var.set(f"No orphaned leftovers found ({kept} kept as referenced)")
             return
 
@@ -1707,18 +1743,19 @@ class ConvoCleanerApp:
                 errors.append(f"{session_dir.name[:12]}: {e}")
 
         history_removed = self._purge_prompt_history(orphan_history_ids, errors)
+        config_note = self._clear_session_records(set(), errors)
 
         if errors:
             messagebox.showwarning(
                 "Partial Success",
                 f"Removed {removed} of {len(orphans)} folder(s) and {history_removed} prompt history line(s)"
-                "\n\nErrors:\n" + "\n".join(errors[:5]),
+                f"{config_note}\n\nErrors:\n" + "\n".join(errors[:5]),
             )
         else:
             messagebox.showinfo(
                 "Success",
                 f"Removed {removed} orphaned folder(s), freeing {self.format_size(total)}, "
-                f"and {history_removed} prompt history line(s)",
+                f"and {history_removed} prompt history line(s){config_note}",
             )
 
         self.status_var.set(f"Swept {removed} orphaned folder(s) and {history_removed} prompt history line(s)")
