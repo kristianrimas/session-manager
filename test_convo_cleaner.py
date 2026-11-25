@@ -44,6 +44,149 @@ class SessionTraceTests(unittest.TestCase):
             self.assertFalse((parent / GONE).exists())
             self.assertTrue((parent / KEPT).is_dir())
 
+    def test_scratchpad_is_found_under_a_hash_named_project_folder(self):
+        self.app.scratchpad_path = self.home / "scratch"
+        project = self.app.scratchpad_path / "5447105475f88856"
+        (project / GONE / "images").mkdir(parents=True)
+        (project / KEPT).mkdir()
+        errors = []
+
+        removed = self.app._remove_scratchpad(GONE, errors)
+
+        self.assertEqual((removed, errors), (True, []))
+        self.assertFalse((project / GONE).exists())
+        self.assertTrue((project / KEPT).is_dir())
+
+    def write_transcript(self, session_id, *lines):
+        path = self.app.claude_projects_path / "C--proj" / f"{session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return path
+
+    def test_deleting_a_resumed_conversation_orphans_only_the_ids_nothing_else_continues(self):
+        earlier, shared, still_open, quoted = (f"{n}{n}{n}{n}{n}{n}{n}{n}-3333-3333-3333-333333333333" for n in "abcd")
+        self.app.claude_projects_path = self.home / "projects"
+        self.app._open_session_ids = lambda: {still_open}
+        deleted = self.write_transcript(
+            GONE,
+            *({"type": "user", "sessionId": sid} for sid in (earlier, shared, still_open, GONE)),
+            {"type": "user", "sessionId": GONE, "message": json.dumps({"sessionId": quoted})},
+        )
+        self.write_transcript(KEPT, {"type": "user", "sessionId": shared}, {"type": "user", "sessionId": KEPT})
+
+        mentioned = self.app._session_ids_in(deleted)
+        deleted.unlink()
+
+        self.assertEqual(mentioned, {earlier, shared, still_open, GONE})
+        self.assertEqual(self.app._orphaned_by_deletion(mentioned, {GONE}), {earlier})
+
+    def test_nothing_is_orphaned_when_the_open_windows_cannot_be_read(self):
+        self.app.claude_projects_path = self.home / "projects"
+        self.app._open_session_ids = lambda: None
+
+        self.assertEqual(self.app._orphaned_by_deletion({"aaaaaaaa-3333-3333-3333-333333333333"}, {GONE}), set())
+
+    def write_config(self):
+        self.app.claude_config_path = self.home / ".claude.json"
+        self.app.claude_backups_path = self.home / "backups"
+        config = {
+            "oauthAccount": {"kept": "é"},
+            "projects": {
+                "C:/a": {"allowedTools": [], "lastGracefulShutdown": True, "lastSessionId": GONE, "lastCost": 1.5},
+                "C:/b": {"lastSessionId": KEPT, "lastCost": 2},
+                "C:/c": {"allowedTools": [], "lastSessionId": self.DELETED_EARLIER, "lastCost": 3},
+                "C:/d": {"lastSessionId": self.OPEN, "lastCost": 4},
+                "C:/e": {"lastCost": 5},
+            },
+        }
+        self.app.claude_config_path.write_bytes(json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8"))
+        # KEPT still has a transcript, and OPEN is a window that has not written one yet.
+        self.app._known_session_ids = lambda: {KEPT}
+        self.app._open_session_ids = lambda: {self.OPEN}
+        return config
+
+    DELETED_EARLIER = "eeeeeeee-3333-3333-3333-333333333333"
+    OPEN = "ffffffff-3333-3333-3333-333333333333"
+
+    def saved_config(self):
+        return json.loads(self.app.claude_config_path.read_text(encoding="utf-8"))
+
+    def test_last_session_record_is_dropped_for_every_project_whose_last_session_is_gone(self):
+        config = self.write_config()
+        errors = []
+
+        result = self.app._scrub_last_session({GONE}, errors)
+
+        self.assertEqual((result, errors), ((2, 0), []))
+        config["projects"]["C:/a"] = {"allowedTools": [], "lastGracefulShutdown": True}
+        config["projects"]["C:/c"] = {"allowedTools": []}
+        self.assertEqual(self.saved_config(), config)
+        self.assertEqual(list(self.home.glob(".claude.json.*")), [])
+
+    def test_with_no_transcripts_to_compare_only_the_deleted_session_counts(self):
+        config = self.write_config()
+        self.app._known_session_ids = lambda: set()
+
+        self.assertEqual(self.app._scrub_last_session({GONE}, []), (1, 0))
+
+        config["projects"]["C:/a"] = {"allowedTools": [], "lastGracefulShutdown": True}
+        self.assertEqual(self.saved_config(), config)
+
+    def test_config_is_left_alone_when_the_open_windows_cannot_be_read(self):
+        self.write_config()
+        before = self.app.claude_config_path.read_bytes()
+        self.app._open_session_ids = lambda: None
+
+        self.assertEqual(self.app._scrub_last_session({GONE}, []), (0, 3))
+        self.assertEqual(self.app.claude_config_path.read_bytes(), before)
+
+    def test_a_write_by_claude_code_since_the_read_is_not_overwritten(self):
+        self.write_config()
+        newer = self.app.claude_config_path.read_bytes() + b"\n"
+
+        def claude_code_writes_meanwhile():
+            self.app.claude_config_path.write_bytes(newer)
+            return {KEPT}
+
+        self.app._known_session_ids = claude_code_writes_meanwhile
+
+        self.assertEqual(self.app._scrub_last_session({GONE}, []), (0, 2))
+        self.assertEqual(self.app.claude_config_path.read_bytes(), newer)
+        self.assertEqual(list(self.home.glob(".claude.json.*")), [])
+
+    def test_backups_of_the_config_lose_the_same_records_and_keep_their_time(self):
+        config = self.write_config()
+        self.app.claude_backups_path.mkdir()
+        stale = self.app.claude_backups_path / ".claude.json.backup.1"
+        stale.write_bytes(self.app.claude_config_path.read_bytes())
+        os.utime(stale, ns=(10**18, 10**18))
+        clean = self.app.claude_backups_path / ".claude.json.backup.2"
+        clean.write_bytes(b'{"projects": {"C:/b": {"lastSessionId": "%s"}}}' % KEPT.encode())
+        errors = []
+
+        self.app._scrub_last_session({GONE}, errors)
+
+        config["projects"]["C:/a"] = {"allowedTools": [], "lastGracefulShutdown": True}
+        config["projects"]["C:/c"] = {"allowedTools": []}
+        self.assertEqual(errors, [])
+        self.assertEqual(json.loads(stale.read_text(encoding="utf-8")), config)
+        self.assertEqual(stale.stat().st_mtime_ns, 10**18)
+        self.assertEqual(clean.read_bytes(), b'{"projects": {"C:/b": {"lastSessionId": "%s"}}}' % KEPT.encode())
+        self.assertEqual(sorted(p.name for p in self.app.claude_backups_path.iterdir()), [stale.name, clean.name])
+
+    def test_only_project_folders_holding_nothing_are_removed(self):
+        self.app.claude_projects_path = self.home / "projects"
+        self.write_transcript(KEPT, {"type": "user", "sessionId": KEPT})
+        (self.app.claude_projects_path / "C--emptied").mkdir()
+        (self.app.claude_projects_path / "C--with-memory" / "memory").mkdir(parents=True)
+        (self.app.claude_projects_path / "C--with-memory" / "memory" / "MEMORY.md").write_text("x")
+        (self.app.claude_projects_path / "stray.txt").write_text("x")
+
+        self.app._remove_empty_project_folders()
+
+        left = sorted(p.name for p in self.app.claude_projects_path.iterdir())
+        self.assertEqual(left, ["C--proj", "C--with-memory", "stray.txt"])
+
     def test_non_uuid_name_never_removes_the_trace_folder_itself(self):
         for parent in self.app.session_trace_paths:
             parent.mkdir()
@@ -207,6 +350,87 @@ class OpenInTerminalTests(unittest.TestCase):
         }
 
         self.assertEqual(self.app._folders_without_session(), ["CodexOnly", "fresh", "Parent"])
+
+
+def herdr_pane(session_id=None):
+    pane = {"cwd": "C:\\work"}
+    if session_id:
+        pane["agent_name"] = "claude"
+        pane["agent_session"] = {"source": "herdr:claude", "agent": "claude", "kind": "id", "value": session_id}
+        pane["agent_resume"] = {"source": "herdr:claude", "agent": "claude", "argv": ["claude", "--resume", session_id]}
+    return pane
+
+
+def herdr_snapshot(panes):
+    # The shape of herdr's tests/fixtures/session/current-herdr-session.json.
+    tab = {"custom_name": None, "layout": {"Pane": 1}, "panes": panes, "zoomed": False, "focused": 1, "root_pane": 1}
+    workspace = {"id": "w1", "custom_name": None, "identity_cwd": "C:\\work", "tabs": [tab], "active_tab": 0}
+    return {"version": 3, "workspaces": [workspace], "active": 0, "selected": 0}
+
+
+class HerdrStateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app.herdr_data_path = Path(tmp.name)
+        self.app._herdr_running = lambda: False
+        self.errors = []
+
+    def save(self, panes, folder=None):
+        folder = folder or self.app.herdr_data_path
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "session.json").write_text(json.dumps(herdr_snapshot(panes), indent=2), encoding="utf-8")
+        (folder / "session-history.json").write_text("{}", encoding="utf-8")
+        return folder
+
+    def panes(self, folder):
+        snapshot = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+        return snapshot["workspaces"][0]["tabs"][0]["panes"]
+
+    def test_clears_only_the_deleted_sessions_pane_and_drops_the_history(self):
+        folder = self.save({"1": herdr_pane(GONE), "2": herdr_pane(KEPT), "3": herdr_pane()})
+
+        self.assertEqual(self.app._scrub_herdr_state({GONE}, self.errors), (1, 0))
+
+        panes = self.panes(folder)
+        self.assertEqual(panes["1"], {"cwd": "C:\\work", "agent_name": "claude"})
+        self.assertEqual(panes["2"], herdr_pane(KEPT))
+        self.assertEqual(panes["3"], herdr_pane())
+        self.assertFalse((folder / "session-history.json").exists())
+        self.assertEqual(self.errors, [])
+
+    def test_named_sessions_are_cleared_too(self):
+        named = self.save({"1": herdr_pane(GONE)}, self.app.herdr_data_path / "sessions" / "work")
+
+        self.assertEqual(self.app._scrub_herdr_state({GONE}, self.errors), (1, 0))
+
+        self.assertEqual(self.panes(named)["1"], {"cwd": "C:\\work", "agent_name": "claude"})
+
+    def test_a_running_herdr_keeps_its_files(self):
+        folder = self.save({"1": herdr_pane(GONE)})
+        before = (folder / "session.json").read_bytes()
+        self.app._herdr_running = lambda: True
+
+        self.assertEqual(self.app._scrub_herdr_state({GONE}, self.errors), (0, 1))
+
+        self.assertEqual((folder / "session.json").read_bytes(), before)
+        self.assertTrue((folder / "session-history.json").exists())
+
+    def test_a_layout_without_the_session_is_not_rewritten(self):
+        folder = self.save({"1": herdr_pane(KEPT)})
+        before = (folder / "session.json").read_bytes()
+
+        self.assertEqual(self.app._scrub_herdr_state({GONE}, self.errors), (0, 0))
+
+        self.assertEqual((folder / "session.json").read_bytes(), before)
+        self.assertTrue((folder / "session-history.json").exists())
+
+    def test_no_herdr_folder_is_not_an_error(self):
+        self.app.herdr_data_path = self.app.herdr_data_path / "absent"
+
+        self.assertEqual(self.app._scrub_herdr_state({GONE}, self.errors), (0, 0))
+        self.assertEqual(self.errors, [])
 
 
 if __name__ == "__main__":

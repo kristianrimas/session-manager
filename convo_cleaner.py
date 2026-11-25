@@ -24,6 +24,12 @@ SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 # history.jsonl from naming a path outside that folder.
 CONTENT_HASH_RE = re.compile(r"^[0-9a-f]+$", re.I)
 
+# The session ID field of a transcript line. A resumed conversation's replayed lines keep the
+# ID they were first written under, so one transcript can carry several.
+SESSION_FIELD_RE = re.compile(
+    rb'"session_?id"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"', re.I
+)
+
 
 class ConvoCleanerApp:
     def __init__(self, root):
@@ -38,6 +44,9 @@ class ConvoCleanerApp:
         self.codex_archived_path = Path.home() / ".codex" / "archived_sessions"
         appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
         self.desktop_sessions_path = Path(appdata) / "Claude" / "claude-code-sessions"
+        # herdr saves its layout to session.json here, and one more per named session
+        # under sessions\<name>
+        self.herdr_data_path = Path(appdata) / "herdr"
         localappdata = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
         self.scratchpad_path = Path(localappdata) / "Temp" / "claude"
         # Other per-session folders Claude Code keeps outside the transcript, each named by session ID
@@ -46,6 +55,10 @@ class ConvoCleanerApp:
         ]
         self.prompt_history_path = Path.home() / ".claude" / "history.jsonl"
         self.paste_cache_path = Path.home() / ".claude" / "paste-cache"
+        # Keeps, per project folder, the ID and usage figures of the last session run there
+        self.claude_config_path = Path.home() / ".claude.json"
+        # Claude Code keeps its last few copies of that file here, as .claude.json.backup.<epoch ms>
+        self.claude_backups_path = Path.home() / ".claude" / "backups"
         # Each open Claude Code window keeps <pid>.json here naming the session it is on
         self.open_sessions_path = Path.home() / ".claude" / "sessions"
         # New Session offers the folders directly inside this one
@@ -1009,6 +1022,7 @@ class ConvoCleanerApp:
         scratchpads_removed = 0
         traces_removed = 0
         deleted_session_ids = set()
+        mentioned_session_ids = set()
         errors = []
         removed_dirs = set()
 
@@ -1044,6 +1058,7 @@ class ConvoCleanerApp:
                     continue
 
                 if source == "claude":
+                    mentioned_session_ids |= self._session_ids_in(jsonl_path)
                     jsonl_path.unlink()
                     safe_id = info["safe_id"]
                     if "/" not in safe_id and "_subagents_" not in safe_id:
@@ -1053,9 +1068,7 @@ class ConvoCleanerApp:
                             shutil.rmtree(folder)
                         # Subagent transcripts share the parent session's scratchpad, so only
                         # a top-level session deletion may remove it.
-                        if self._remove_scratchpad(
-                            info["project_folder_name"], info["session_filename"], errors
-                        ):
+                        if self._remove_scratchpad(info["session_filename"], errors):
                             scratchpads_removed += 1
                         traces_removed += self._remove_session_traces(info["session_filename"], errors)
                         deleted_session_ids.add(info["session_filename"])
@@ -1098,8 +1111,37 @@ class ConvoCleanerApp:
                             errors.append(f"Failed to update index for {proj_name}: {e}")
                     break
 
-        history_removed = self._purge_prompt_history(deleted_session_ids, errors)
+        self._remove_empty_project_folders()
 
+        for session_id in self._orphaned_by_deletion(mentioned_session_ids, deleted_session_ids):
+            scratchpads_removed += self._remove_scratchpad(session_id, errors)
+            traces_removed += self._remove_session_traces(session_id, errors)
+            deleted_session_ids.add(session_id)
+
+        history_removed = self._purge_prompt_history(deleted_session_ids, errors)
+        herdr_cleared, herdr_left = self._scrub_herdr_state(deleted_session_ids, errors)
+        config_cleared, config_left = self._scrub_last_session(deleted_session_ids, errors)
+
+        config_note = ""
+        if config_cleared:
+            config_note += f"\nAlso cleared the last-session record of {config_cleared} project(s) in .claude.json."
+        if config_left:
+            config_note += (
+                f"\n.claude.json could not be changed safely just now, so the last-session record "
+                f"of {config_left} project(s) was left. The next delete retries."
+            )
+
+        herdr_note = ""
+        if herdr_cleared:
+            herdr_note += (
+                f"\nAlso cleared {herdr_cleared} herdr pane reference(s). "
+                "herdr restores that layout without scrollback next time."
+            )
+        if herdr_left:
+            herdr_note += (
+                f"\nherdr is running, so {herdr_left} pane reference(s) were left. "
+                "Close those panes in herdr."
+            )
         scratch_note = (
             f"\nAlso removed {scratchpads_removed} temp scratchpad folder(s)."
             if scratchpads_removed
@@ -1115,32 +1157,50 @@ class ConvoCleanerApp:
         if errors:
             messagebox.showwarning(
                 "Partial Success",
-                f"Deleted {deleted_count} session(s){scratch_note}{trace_note}\n\nErrors:\n"
+                f"Deleted {deleted_count} session(s){scratch_note}{trace_note}{config_note}{herdr_note}\n\nErrors:\n"
                 + "\n".join(errors[:5]),
             )
         else:
             messagebox.showinfo(
-                "Success", f"Successfully deleted {deleted_count} session(s){scratch_note}{trace_note}"
+                "Success",
+                f"Successfully deleted {deleted_count} session(s){scratch_note}{trace_note}{config_note}{herdr_note}",
             )
 
         self.load_all()
 
-    def _remove_scratchpad(self, project_folder_name, session_filename, errors):
+    def _remove_empty_project_folders(self):
+        """Remove every project folder that holds nothing.
+
+        A project folder is named after the working directory, so an empty one is still a
+        trace. All of them are checked, which also catches those earlier deletions emptied.
+        """
+        if not self.claude_projects_path.is_dir():
+            return
+        for project_folder in self.claude_projects_path.iterdir():
+            self._cleanup_empty_dirs(project_folder, self.claude_projects_path)
+
+    def _remove_scratchpad(self, session_filename, errors):
         """Delete the temp scratchpad (screenshots, scratch scripts) a session left behind.
 
-        Claude Code writes these to Temp\\claude\\<project>\\<session-id>\\ using the same
-        project-folder encoding as ~/.claude/projects, so the names map across directly.
+        Claude Code writes these to Temp\\claude\\<project>\\<session-id>\\. <project> is a
+        16-hex name unrelated to the folder names in ~/.claude/projects, so the session ID
+        is what finds the scratchpad.
         """
-        scratch_dir = self.scratchpad_path / project_folder_name / session_filename
-        if not scratch_dir.is_dir():
+        # The name goes into a glob, so only a real session UUID may name what gets deleted.
+        if not SESSION_ID_RE.match(session_filename):
             return False
-        try:
-            shutil.rmtree(scratch_dir)
-        except OSError as e:
-            errors.append(f"Failed to delete scratchpad {session_filename[:12]}: {e}")
-            return False
-        self._cleanup_empty_dirs(scratch_dir.parent, self.scratchpad_path)
-        return True
+        removed = False
+        for scratch_dir in self.scratchpad_path.glob(f"*/{session_filename}"):
+            if not scratch_dir.is_dir():
+                continue
+            try:
+                shutil.rmtree(scratch_dir)
+            except OSError as e:
+                errors.append(f"Failed to delete scratchpad {session_filename[:12]}: {e}")
+                continue
+            self._cleanup_empty_dirs(scratch_dir.parent, self.scratchpad_path)
+            removed = True
+        return removed
 
     def _remove_session_traces(self, session_id, errors):
         """Delete a session's folders under file-history, session-env and uploads.
@@ -1162,6 +1222,119 @@ class ConvoCleanerApp:
             except OSError as e:
                 errors.append(f"Failed to delete {parent.name} for {session_id[:12]}: {e}")
         return removed
+
+    @staticmethod
+    def _session_ids_in(jsonl_path):
+        """Every session ID a transcript's lines carry: its own and any it was resumed from."""
+        try:
+            return {found.decode("ascii") for found in SESSION_FIELD_RE.findall(jsonl_path.read_bytes())}
+        except OSError:
+            return set()
+
+    def _orphaned_by_deletion(self, mentioned_ids, deleted_ids):
+        """Of the session IDs the deleted transcripts carried, those no conversation continues.
+
+        These are the earlier IDs of a resumed conversation. Their leftovers were kept while
+        that transcript existed, and the checks Sweep Orphans makes decide that they can go.
+        """
+        candidates = mentioned_ids - deleted_ids
+        open_ids = self._open_session_ids()
+        # Not knowing which sessions are live leaves these to Sweep Orphans and its time guard.
+        if not candidates or open_ids is None:
+            return set()
+        candidates -= self._known_session_ids() | open_ids
+        return candidates - self._referenced_session_ids(candidates)
+
+    # Project settings in .claude.json named last* that say nothing about what the last session did.
+    KEPT_LAST_KEYS = ("lastGracefulShutdown", "lastVersionBase")
+
+    def _scrub_last_session(self, session_ids, errors):
+        """Drop the last-session record .claude.json keeps for a project whose last session is gone.
+
+        The backup copies Claude Code keeps of that file are cleared the same way.
+        Returns (projects cleared, projects left alone), counting .claude.json itself.
+        """
+        if not self.claude_config_path.exists():
+            return 0, 0
+        try:
+            # Taken before the read, so a write landing during the read also shows up below.
+            read_at = self.claude_config_path.stat()
+            config = json.loads(self.claude_config_path.read_bytes().decode("utf-8"))
+        except (OSError, ValueError) as e:
+            errors.append(f"Failed to read .claude.json: {e}")
+            return 0, 0
+
+        open_ids = self._open_session_ids()
+        known = self._known_session_ids()
+        stale = self._drop_gone_last_sessions(config, session_ids, known, open_ids)
+        # Not knowing which sessions are live leaves every copy as it is.
+        if open_ids is None:
+            return 0, stale
+        self._scrub_config_backups(session_ids, known, open_ids, errors)
+        if not stale:
+            return 0, 0
+
+        tmp_path = self.claude_config_path.with_name(self.claude_config_path.name + ".tmp")
+        try:
+            # Bytes, so the line endings stay LF as Claude Code writes them.
+            tmp_path.write_bytes(json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8"))
+            # Claude Code rewrites this file while it runs. Replacing it only when it is as it
+            # was read keeps a write of its own from being overwritten with older content.
+            now = self.claude_config_path.stat()
+            if (now.st_mtime_ns, now.st_size) != (read_at.st_mtime_ns, read_at.st_size):
+                tmp_path.unlink()
+                return 0, stale
+            os.replace(tmp_path, self.claude_config_path)
+        except OSError as e:
+            errors.append(f"Failed to rewrite .claude.json: {e}")
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return 0, 0
+        return stale, 0
+
+    def _drop_gone_last_sessions(self, config, session_ids, known, open_ids):
+        """Strip the last-session fields from each project of a loaded .claude.json whose last session is gone.
+
+        Gone means one of `session_ids`, or a session with no transcript left, which also
+        catches the records earlier deletions left behind. A session open in a window is
+        never gone. Returns how many projects were stripped.
+        """
+        projects = config.get("projects") if isinstance(config, dict) else None
+        stripped = 0
+        for project in projects.values() if isinstance(projects, dict) else []:
+            last_id = project.get("lastSessionId") if isinstance(project, dict) else None
+            if not isinstance(last_id, str) or last_id in (open_ids or ()):
+                continue
+            # With no transcripts to compare against every record looks stale, so only the
+            # sessions deleted just now count then.
+            if last_id in session_ids or (known and last_id not in known):
+                for key in [k for k in project if k.startswith("last") and k not in self.KEPT_LAST_KEYS]:
+                    del project[key]
+                stripped += 1
+        return stripped
+
+    def _scrub_config_backups(self, session_ids, known, open_ids, errors):
+        """Clear the same last-session records from the copies of .claude.json Claude Code keeps as backups."""
+        # Listed up front, so the temp files written below are not picked up as backups.
+        for backup in sorted(self.claude_backups_path.glob(self.claude_config_path.name + ".backup.*")):
+            tmp_path = backup.with_name("tmp." + backup.name)
+            try:
+                written = backup.stat()
+                config = json.loads(backup.read_bytes().decode("utf-8"))
+                if not self._drop_gone_last_sessions(config, session_ids, known, open_ids):
+                    continue
+                tmp_path.write_bytes(json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8"))
+                # Each backup keeps its own time, in case Claude Code orders them by it.
+                os.utime(tmp_path, ns=(written.st_atime_ns, written.st_mtime_ns))
+                os.replace(tmp_path, backup)
+            except (OSError, ValueError) as e:
+                errors.append(f"Failed to clear backup {backup.name}: {e}")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @staticmethod
     def _parse_history_line(line):
@@ -1253,6 +1426,103 @@ class ConvoCleanerApp:
             except OSError as e:
                 errors.append(f"Failed to delete paste {content_hash}: {e}")
         return removed
+
+    # The saved pane fields that can carry the session ID herdr passes to `claude --resume`.
+    HERDR_SESSION_FIELDS = ("agent_session", "agent_resume", "launch_argv")
+
+    def _scrub_herdr_state(self, session_ids, errors):
+        """Drop herdr's saved pane references to these Claude sessions.
+
+        Returns (panes cleared, panes left alone because herdr is running).
+        """
+        if not session_ids:
+            return 0, 0
+        paths = [self.herdr_data_path / "session.json"]
+        paths += sorted(self.herdr_data_path.glob("sessions/*/session.json"))
+
+        running = None
+        cleared = left = 0
+        for path in paths:
+            try:
+                snapshot = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as e:
+                errors.append(f"Failed to read herdr state {path.parent.name}: {e}")
+                continue
+
+            found = self._drop_herdr_references(snapshot, session_ids)
+            if not found:
+                continue
+            # A running herdr holds the layout in memory and rewrites session.json from it,
+            # so an edit made now would be undone by its next save.
+            if running is None:
+                running = self._herdr_running()
+            if running:
+                left += found
+                continue
+
+            tmp_path = path.with_name(path.name + ".tmp")
+            try:
+                tmp_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_path, path)
+                # herdr only loads history whose fingerprint, a hash of all of session.json,
+                # still matches, so this file is dead after the edit. It also holds the
+                # deleted conversation's on-screen text.
+                path.with_name("session-history.json").unlink(missing_ok=True)
+            except OSError as e:
+                errors.append(f"Failed to update herdr state {path.parent.name}: {e}")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            cleared += found
+        return cleared, left
+
+    @classmethod
+    def _drop_herdr_references(cls, snapshot, session_ids):
+        """Remove, in place, the fields naming these sessions. Returns how many panes changed."""
+
+        def names_session(value):
+            if isinstance(value, str):
+                return value in session_ids
+            if isinstance(value, dict):
+                return any(names_session(v) for v in value.values())
+            if isinstance(value, list):
+                return any(names_session(v) for v in value)
+            return False
+
+        changed = 0
+        try:
+            for workspace in snapshot["workspaces"]:
+                for tab in workspace["tabs"]:
+                    for pane in tab["panes"].values():
+                        stale = [f for f in cls.HERDR_SESSION_FIELDS if names_session(pane.get(f))]
+                        for field in stale:
+                            del pane[field]
+                        changed += bool(stale)
+        except (KeyError, TypeError, AttributeError):
+            # Not the layout this was written against, so whatever was not reached stays as is.
+            pass
+        return changed
+
+    @staticmethod
+    def _herdr_running():
+        """Whether a herdr process exists. Not knowing counts as running, so its files are left alone."""
+        if os.name != "nt":
+            return True
+        try:
+            listing = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq herdr.exe", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return listing.returncode != 0 or "herdr.exe" in listing.stdout.lower()
 
     def _known_session_ids(self):
         """Every session ID that names a transcript file on disk."""
