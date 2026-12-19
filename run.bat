@@ -1,14 +1,14 @@
 @echo off
-rem pushd so the tests can import convo_cleaner from this folder
+rem pushd so the tests can import session_manager from this folder
 pushd "%~dp0"
-python -m unittest -v test_convo_cleaner
+python -m unittest -v test_session_manager
 if errorlevel 1 (
     echo.
-    echo Tests failed - not starting ConvoCleaner.
+    echo Tests failed - not starting SessionManager.
     popd
     pause
     exit /b 1
 )
 popd
-python "%~dp0convo_cleaner.py"
+python "%~dp0session_manager.py"
 pause

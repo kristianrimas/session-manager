@@ -1,6 +1,7 @@
 """
-Conversation Manager (Claude + Codex)
+Session Manager (Claude + Codex)
 A GUI tool to view and delete conversations from Claude Code and Codex.
+Runs on Windows and macOS.
 """
 
 import ctypes
@@ -8,13 +9,15 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import tkinter as tk
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tkinter import messagebox, ttk
 
 # Scratchpad folders are named after the session UUID. Matching on this shape keeps the
@@ -43,8 +46,21 @@ CODEX_LIVE_SECONDS = 600
 
 CODEX_CLI_MISSING = "Codex CLI not found: removed the session files, but Codex's own history may still list them."
 
+IS_WINDOWS = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
 
-class ConvoCleanerApp:
+# The terminal Open in Terminal and New Session start, named in their messages.
+TERMINAL_NAME = "Windows Terminal" if IS_WINDOWS else "Terminal"
+
+
+def path_key(path):
+    """A key under which two spellings of one directory compare equal."""
+    key = os.path.normcase(os.path.normpath(path))
+    # macOS volumes ignore case by default, as Windows does, but normcase leaves it alone there.
+    return key.lower() if IS_MAC else key
+
+
+class SessionManagerApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Session Manager")
@@ -58,13 +74,24 @@ class ConvoCleanerApp:
         self.codex_archived_path = self.codex_home / "archived_sessions"
         # Every picture a Codex session makes is kept here, in a folder named by session ID
         self.codex_images_path = self.codex_home / "generated_images"
-        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        self.desktop_sessions_path = Path(appdata) / "Claude" / "claude-code-sessions"
+        if IS_WINDOWS:
+            appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+            herdr_parent = appdata
+            localappdata = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+            self.scratchpad_path = Path(localappdata) / "Temp" / "claude"
+            # New Session offers the folders directly inside this one
+            self.new_session_root = Path("C:\\_Projects")
+        else:
+            config_home = Path.home() / ".config"
+            appdata = Path.home() / "Library" / "Application Support" if IS_MAC else config_home
+            herdr_parent = config_home
+            # /tmp is a link on macOS; resolved so the paths compare equal to what a walk returns.
+            self.scratchpad_path = Path("/tmp").resolve() / f"claude-{os.getuid()}"
+            self.new_session_root = Path.home() / "Work" / "Projects"
+        self.desktop_sessions_path = appdata / "Claude" / "claude-code-sessions"
         # herdr saves its layout to session.json here, and one more per named session
-        # under sessions\<name>
-        self.herdr_data_path = Path(appdata) / "herdr"
-        localappdata = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-        self.scratchpad_path = Path(localappdata) / "Temp" / "claude"
+        # under sessions/<name>
+        self.herdr_data_path = herdr_parent / "herdr"
         # Other per-session folders Claude Code keeps outside the transcript, each named by session ID
         self.session_trace_paths = [
             Path.home() / ".claude" / name for name in ("file-history", "session-env", "uploads")
@@ -77,8 +104,6 @@ class ConvoCleanerApp:
         self.claude_backups_path = Path.home() / ".claude" / "backups"
         # Each open Claude Code window keeps <pid>.json here naming the session it is on
         self.open_sessions_path = Path.home() / ".claude" / "sessions"
-        # New Session offers the folders directly inside this one
-        self.new_session_root = Path("C:\\_Projects")
 
         # Data storage
         self.groups_data = {}
@@ -180,24 +205,30 @@ class ConvoCleanerApp:
         self.delete_btn = ttk.Button(btn_frame, text="Delete Selected", command=self.delete_selected)
         self.delete_btn.pack(side=tk.RIGHT)
 
-        ttk.Button(btn_frame, text="Select All Sessions", command=self.select_all_sessions).pack(
+        # macOS buttons are wider, so one row would push these off the window there.
+        select_frame = btn_frame
+        if not IS_WINDOWS:
+            select_frame = ttk.Frame(main_frame)
+            select_frame.pack(fill=tk.X, pady=(8, 0))
+
+        ttk.Button(select_frame, text="Select All Sessions", command=self.select_all_sessions).pack(
             side=tk.RIGHT, padx=(0, 10)
         )
 
         # Agent-only and Codex-only selection, with an age guard so a session you are still
         # working in is never swept up. Packed right-to-left, so this reads as:
         # [keep newer than (days)] [3] [Select [Codex]] [Select [agent]].
-        ttk.Button(btn_frame, text="Select [agent]", command=self.select_agent_sessions).pack(
+        ttk.Button(select_frame, text="Select [agent]", command=self.select_agent_sessions).pack(
             side=tk.RIGHT, padx=(0, 10)
         )
-        ttk.Button(btn_frame, text="Select [Codex]", command=self.select_codex_sessions).pack(
+        ttk.Button(select_frame, text="Select [Codex]", command=self.select_codex_sessions).pack(
             side=tk.RIGHT, padx=(0, 6)
         )
         self.age_guard_var = tk.StringVar(value="3")
-        ttk.Spinbox(btn_frame, from_=0, to=365, width=4, textvariable=self.age_guard_var).pack(
+        ttk.Spinbox(select_frame, from_=0, to=365, width=4, textvariable=self.age_guard_var).pack(
             side=tk.RIGHT, padx=(0, 6)
         )
-        ttk.Label(btn_frame, text="keep newer than (days):").pack(side=tk.RIGHT)
+        ttk.Label(select_frame, text="keep newer than (days):").pack(side=tk.RIGHT)
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready")
@@ -282,6 +313,7 @@ class ConvoCleanerApp:
             }
 
             group_node = self.tree.insert("", tk.END, iid=group_iid, text=display, open=False, tags=("group",))
+            recorded_cwd = ""
 
             for jsonl_path in sorted(jsonl_files, key=lambda p: p.stat().st_mtime, reverse=True):
                 session_filename = jsonl_path.stem
@@ -307,6 +339,7 @@ class ConvoCleanerApp:
                     branch = si.get("branch", "")
                     cwd = si.get("cwd", "")
 
+                recorded_cwd = recorded_cwd or cwd
                 size = self._get_file_size(jsonl_path)
                 total_size += jsonl_path.stat().st_size if jsonl_path.exists() else 0
 
@@ -332,6 +365,13 @@ class ConvoCleanerApp:
                     tags=("session",),
                 )
                 total_sessions += 1
+
+            # The folder name turns every separator into "-", so a hyphenated folder cannot
+            # be read back from it. The launch directory in the transcripts can.
+            if "originalPath" not in index_data and recorded_cwd:
+                self.tree.item(
+                    group_node, text=f"[Claude] {self._shorten_path(recorded_cwd)} ({len(jsonl_files)})"
+                )
 
         return total_sessions, total_size
 
@@ -660,6 +700,9 @@ class ConvoCleanerApp:
 
     def _decode_folder_name(self, folder_name):
         path = folder_name
+        # A leading "-" is the root of a macOS or Linux path: -Users-me-proj is /Users/me/proj.
+        if path.startswith("-"):
+            return path.replace("-", "/")
         if path.startswith("C--") or path.startswith("c--"):
             path = "C:\\" + path[3:]
         path = path.replace("-", "\\")
@@ -882,12 +925,12 @@ class ConvoCleanerApp:
             self.status_var.set("Ready")
 
     def _cwds_of(self, session_ids):
-        # Keyed by normcase so C:\X and c:\x count as one directory.
+        # Keyed so C:\X and c:\x count as one directory.
         cwds = {}
         for session_id in session_ids:
             cwd = self.session_lookup.get(session_id, {}).get("cwd")
             if cwd:
-                cwds.setdefault(os.path.normcase(cwd), cwd)
+                cwds.setdefault(path_key(cwd), cwd)
         return list(cwds.values())
 
     def _selected_session_ids(self):
@@ -925,7 +968,7 @@ class ConvoCleanerApp:
         ):
             return
         if self._start_terminal("Open in Terminal", sessions):
-            self.status_var.set(f"Opened {len(sessions)} session(s) in Windows Terminal{skipped_note}")
+            self.status_var.set(f"Opened {len(sessions)} session(s) in {TERMINAL_NAME}{skipped_note}")
 
     def new_session(self):
         name = self.new_folder_var.get()
@@ -939,28 +982,49 @@ class ConvoCleanerApp:
             self.status_var.set(f"Started a new session in {folder}")
 
     def _start_terminal(self, dialog_title, sessions):
-        """Open one Windows Terminal tab per (cwd, session ID); False when it could not start."""
+        """Open one terminal per (cwd, session ID); False when it could not start.
+
+        Windows Terminal gets a tab each, macOS Terminal a window each.
+        """
         try:
-            # A named window collects every tab opened from here; without -w each click opens a new window.
-            subprocess.Popen(["wt.exe", "-w", "ConvoCleaner", *self._terminal_args(sessions)])
-        except OSError as e:
-            messagebox.showerror(dialog_title, f"Could not start Windows Terminal: {e}")
+            if IS_WINDOWS:
+                # A named window collects every tab opened from here; without -w each click opens a new window.
+                subprocess.Popen(["wt.exe", "-w", "SessionManager", *self._terminal_args(sessions)])
+            elif IS_MAC:
+                result = subprocess.run(
+                    ["osascript", "-e", self._terminal_script(sessions)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    # Long enough to answer the first-run prompt that lets this app control Terminal.
+                    timeout=120,
+                )
+                if result.returncode != 0:
+                    raise OSError(result.stderr.strip() or f"osascript exited with {result.returncode}")
+            else:
+                raise OSError("opening a terminal is only set up for Windows and macOS")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            messagebox.showerror(dialog_title, f"Could not start {TERMINAL_NAME}: {e}")
             return False
         return True
 
     def _folders_without_session(self):
         """Names of the folders in new_session_root that Open in Terminal has no session for."""
         taken = {
-            os.path.normcase(os.path.normpath(info["cwd"]))
+            path_key(info["cwd"])
             for info in self.session_lookup.values()
             if self._can_resume(info)
         }
         try:
-            folders = [entry for entry in os.scandir(self.new_session_root) if entry.is_dir()]
+            # Dot-folders (.venv, .claude) are tooling, not projects.
+            folders = [
+                entry for entry in os.scandir(self.new_session_root)
+                if entry.is_dir() and not entry.name.startswith(".")
+            ]
         except OSError:
             return []
         return sorted(
-            (entry.name for entry in folders if os.path.normcase(entry.path) not in taken), key=str.lower
+            (entry.name for entry in folders if path_key(entry.path) not in taken), key=str.lower
         )
 
     def _resumable_sessions(self, session_ids):
@@ -989,30 +1053,62 @@ class ConvoCleanerApp:
         )
 
     @staticmethod
-    def _terminal_args(sessions):
+    def _titled_sessions(sessions, path_type):
+        """(title, cwd, session ID) per session, a folder's sessions together and numbered.
+
+        `path_type` is the kind of path the cwds are, which decides where the folder name starts.
+        """
+        by_folder = {}
+        for cwd, session_id in sessions:
+            by_folder.setdefault(path_key(cwd), []).append((cwd, session_id))
+
+        titled = []
+        for folder_sessions in by_folder.values():
+            for number, (cwd, session_id) in enumerate(folder_sessions, 1):
+                title = path_type(cwd).name or cwd
+                if len(folder_sessions) > 1:
+                    title = f"{title} · {number}"
+                titled.append((title, cwd, session_id))
+        return titled
+
+    @classmethod
+    def _terminal_args(cls, sessions):
         """Windows Terminal arguments for one tab per (cwd, session ID), a folder's tabs together.
 
         A session ID of None starts a new session in that folder.
         """
-        by_folder = {}
-        for cwd, session_id in sessions:
-            by_folder.setdefault(os.path.normcase(cwd), []).append((cwd, session_id))
-
         args = []
-        for folder_sessions in by_folder.values():
-            for number, (cwd, session_id) in enumerate(folder_sessions, 1):
-                title = Path(cwd).name or cwd
-                if len(folder_sessions) > 1:
-                    title = f"{title} · {number}"
-                if args:
-                    args.append(";")
-                # Windows Terminal splits its command line on ";" unless it is escaped.
-                args += ["new-tab", "--title", title.replace(";", "\\;"), "-d", cwd.replace(";", "\\;")]
-                # -NoExit keeps the tab, in that directory, after Claude exits.
-                args += ["powershell", "-NoExit", "-Command", "claude"]
-                if session_id:
-                    args += ["--resume", session_id]
+        for title, cwd, session_id in cls._titled_sessions(sessions, PureWindowsPath):
+            if args:
+                args.append(";")
+            # Windows Terminal splits its command line on ";" unless it is escaped.
+            args += ["new-tab", "--title", title.replace(";", "\\;"), "-d", cwd.replace(";", "\\;")]
+            # -NoExit keeps the tab, in that directory, after Claude exits.
+            args += ["powershell", "-NoExit", "-Command", "claude"]
+            if session_id:
+                args += ["--resume", session_id]
         return args
+
+    @classmethod
+    def _terminal_script(cls, sessions):
+        """AppleScript that opens one macOS Terminal window per (cwd, session ID).
+
+        A session ID of None starts a new session in that folder. The window's shell stays
+        open, in that directory, after Claude exits.
+        """
+        lines = ['tell application "Terminal"']
+        for title, cwd, session_id in cls._titled_sessions(sessions, Path):
+            command = f"cd {shlex.quote(cwd)} && claude"
+            if session_id:
+                command += f" --resume {shlex.quote(session_id)}"
+            lines.append(f"set newTab to do script {cls._applescript_string(command)}")
+            lines.append(f"set custom title of newTab to {cls._applescript_string(title)}")
+        lines += ["activate", "end tell"]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _applescript_string(text):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     def select_all_sessions(self):
         selected = self.tree.selection()
@@ -1407,9 +1503,9 @@ class ConvoCleanerApp:
     def _remove_scratchpad(self, session_filename, errors):
         """Delete the temp scratchpad (screenshots, scratch scripts) a session left behind.
 
-        Claude Code writes these to Temp\\claude\\<project>\\<session-id>\\. <project> is a
-        16-hex name unrelated to the folder names in ~/.claude/projects, so the session ID
-        is what finds the scratchpad.
+        Claude Code writes these to Temp\\claude\\<project>\\<session-id>\\ on Windows and
+        /tmp/claude-<uid>/<project>/<session-id>/ on macOS. <project> is not always the folder
+        name used in ~/.claude/projects, so the session ID is what finds the scratchpad.
         """
         # The name goes into a glob, so only a real session UUID may name what gets deleted.
         if not SESSION_ID_RE.match(session_filename):
@@ -1735,8 +1831,15 @@ class ConvoCleanerApp:
     @staticmethod
     def _herdr_running():
         """Whether a herdr process exists. Not knowing counts as running, so its files are left alone."""
-        if os.name != "nt":
-            return True
+        if not IS_WINDOWS:
+            try:
+                # Not pgrep: it leaves out its own ancestors, and this may run in a herdr pane.
+                listing = subprocess.run(["ps", "-Ao", "comm="], capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return True
+            if listing.returncode != 0:
+                return True
+            return any(os.path.basename(line.strip()) == "herdr" for line in listing.stdout.splitlines())
         try:
             listing = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq herdr.exe", "/FO", "CSV", "/NH"],
@@ -1761,7 +1864,7 @@ class ConvoCleanerApp:
         None rather than a partial answer, since a missing ID would let the sweep delete a
         live session's files.
         """
-        if os.name != "nt" or not self.open_sessions_path.is_dir():
+        if not self.open_sessions_path.is_dir():
             return None
         open_ids = set()
         try:
@@ -1779,7 +1882,16 @@ class ConvoCleanerApp:
 
     @staticmethod
     def _process_running(pid):
-        # os.kill(pid, 0) is the usual liveness probe, but on Windows it terminates the process.
+        if not IS_WINDOWS:
+            try:
+                os.kill(pid, 0)  # signal 0 only checks that the process exists
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return True  # no permission to signal it, or cannot tell: keep its session protected
+            return True
+
+        # On Windows os.kill(pid, 0) terminates the process, so it is asked for its exit code instead.
         from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -2029,7 +2141,7 @@ def main():
         root.iconbitmap(default="")
     except Exception:
         pass
-    app = ConvoCleanerApp(root)
+    app = SessionManagerApp(root)
     root.mainloop()
 
 

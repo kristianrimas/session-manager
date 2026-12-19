@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from convo_cleaner import CODEX_CLI_MISSING, ConvoCleanerApp
+from session_manager import CODEX_CLI_MISSING, SessionManagerApp
 
 GONE = "11111111-1111-1111-1111-111111111111"
 KEPT = "22222222-2222-2222-2222-222222222222"
@@ -25,7 +25,7 @@ class SessionTraceTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         # Skip __init__ so no Tk window opens; only the paths these methods read are set.
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
         self.app.session_trace_paths = [self.home / n for n in ("file-history", "session-env", "uploads")]
         self.app.prompt_history_path = self.home / "history.jsonl"
         self.app.paste_cache_path = self.home / "paste-cache"
@@ -231,16 +231,15 @@ class OpenSessionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
         self.app.open_sessions_path = Path(tmp.name)
 
     def write_window(self, pid, session_id):
         entry = {"pid": pid, "sessionId": session_id}
         (self.app.open_sessions_path / f"{pid}.json").write_text(json.dumps(entry), encoding="utf-8")
 
-    @unittest.skipUnless(os.name == "nt", "reads Windows process state")
     def test_lists_only_sessions_whose_window_is_still_running(self):
-        # Popen keeps the exited process's handle open, so its PID cannot be reused mid-test.
+        # On Windows, Popen keeps the exited process's handle open, so its PID cannot be reused mid-test.
         exited = subprocess.Popen([sys.executable, "-c", "pass"])
         exited.wait()
         self.write_window(os.getpid(), KEPT)
@@ -266,7 +265,7 @@ class CopyCwdTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
 
     def test_cwd_is_the_launch_directory_recorded_in_the_transcript(self):
         # The project folder name C---Projects cannot say this was C:\_Projects.
@@ -280,7 +279,7 @@ class CopyCwdTests(unittest.TestCase):
 
         self.assertEqual(self.app._parse_claude_session(path)["cwd"], "C:\\_Projects")
 
-    @unittest.skipUnless(os.name == "nt", "Windows paths compare case-insensitively")
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "darwin", "paths compare case-sensitively here")
     def test_one_directory_in_two_spellings_is_one_directory(self):
         self.app.session_lookup = {"a": {"cwd": "C:\\X"}, "b": {"cwd": "c:\\x"}, "c": {"cwd": ""}}
 
@@ -297,7 +296,7 @@ class OpenInTerminalTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = tmp.name
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
         self.app._open_session_ids = lambda: {KEPT}
 
     def claude(self, name, cwd=None):
@@ -365,6 +364,33 @@ class OpenInTerminalTests(unittest.TestCase):
             args, ["new-tab", "--title", "Mods", "-d", "C:\\a\\Mods", "powershell", "-NoExit", "-Command", "claude"]
         )
 
+    def test_macos_terminal_gets_a_titled_window_per_session(self):
+        script = self.app._terminal_script([("/a/Mods", GONE), ("/a/So lo", None), ("/a/Mods", KEPT)])
+
+        self.assertEqual(
+            script.split("\n"),
+            [
+                'tell application "Terminal"',
+                f'set newTab to do script "cd /a/Mods && claude --resume {GONE}"',
+                'set custom title of newTab to "Mods \u00b7 1"',
+                f'set newTab to do script "cd /a/Mods && claude --resume {KEPT}"',
+                'set custom title of newTab to "Mods \u00b7 2"',
+                """set newTab to do script "cd '/a/So lo' && claude\"""",
+                'set custom title of newTab to "So lo"',
+                "activate",
+                "end tell",
+            ],
+        )
+
+    def test_a_quote_in_a_folder_name_cannot_end_the_applescript_string(self):
+        script = self.app._terminal_script([('/a/say "hi"', None)])
+
+        self.assertIn("""do script "cd '/a/say \\"hi\\"' && claude\"""", script)
+
+    def test_a_posix_project_folder_name_decodes_to_its_path(self):
+        self.assertEqual(self.app._decode_folder_name("-Users-me-proj"), "/Users/me/proj")
+        self.assertEqual(self.app._decode_folder_name("C--Work-proj"), "C:\\Work\\proj")
+
     def test_only_folders_with_no_resumable_session_are_offered(self):
         root = Path(self.folder)
         for name in ("Used", "fresh", "Parent", "Parent/src", "CodexOnly"):
@@ -400,7 +426,7 @@ class HerdrStateTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
         self.app.herdr_data_path = Path(tmp.name)
         self.app._herdr_running = lambda: False
         self.errors = []
@@ -465,7 +491,7 @@ class CodexTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        self.app = SessionManagerApp.__new__(SessionManagerApp)
         self.app.codex_home = Path(tmp.name)
         self.app.codex_sessions_path = self.app.codex_home / "sessions"
         self.app.codex_images_path = self.app.codex_home / "generated_images"
@@ -602,7 +628,7 @@ class FolderSelectionTests(unittest.TestCase):
     GROUPS = {"grp_a": ["sess_a1", "sess_a2"], "grp_b": ["sess_b1"], "grp_c": ["sess_c1"]}
 
     def app_with(self, selected):
-        app = ConvoCleanerApp.__new__(ConvoCleanerApp)
+        app = SessionManagerApp.__new__(SessionManagerApp)
         app.tree = FakeTree(self.GROUPS, selected)
         return app
 
